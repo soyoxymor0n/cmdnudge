@@ -1,8 +1,11 @@
 #!/usr/bin/env node
 /**
- * feature-drift - does docs/features/*.md agree with the repo's GitHub issues?
+ * feature-drift - does the feature doc agree with the repo's GitHub issues?
  *
- *   node tools/feature-drift.mjs [--strict] [--docs docs/features] [--id-pattern 'F\d+[a-z]?']
+ *   node tools/feature-drift.mjs [--strict] [--docs docs/setup] [--id-pattern 'F\d+[a-z]?']
+ *
+ * This repo keeps its features in docs/setup/02-features.md, not docs/features,
+ * so the default is docs/setup (#37).
  *
  * Doc side: level-3 headings "### F12 - Title". Issue side: titles "[F12] Title"
  * (read with `gh issue list --state all --limit 500`). Reports features with no
@@ -16,6 +19,8 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const DEFAULT_ID = String.raw`F\d+[a-z]?`;
+
+export const DEFAULT_DOCS = 'docs/setup';
 
 export function parseDocFeatures(md, idPattern = DEFAULT_ID) {
   const re = new RegExp(String.raw`^###\s+(${idPattern})\s*[-—–:]\s*(.+)$`);
@@ -53,7 +58,7 @@ function main() {
   const argv = process.argv.slice(2);
   const val = (f, d) => { const i = argv.indexOf(f); return i === -1 ? d : argv[i + 1]; };
   const idPattern = val('--id-pattern', DEFAULT_ID);
-  const docsDir = resolve(val('--docs', 'docs/features'));
+  const docsDir = resolve(val('--docs', DEFAULT_DOCS));
   const strict = argv.includes('--strict');
   const docs = existsSync(docsDir)
     ? readdirSync(docsDir).filter((f) => f.endsWith('.md')).flatMap((f) => parseDocFeatures(readFileSync(join(docsDir, f), 'utf8'), idPattern))

@@ -74,6 +74,93 @@
 - **[P1] Landing page** on cmdnudge.com: hero, how it works, privacy ("read the code"), downloads, footer link to Mac Mouse Fix NG. Copy: [`07-landing-copy-strategy.md`](07-landing-copy-strategy.md).
 - **[P1] Privacy page** (an account exists, so a privacy page is required; `legal-pages` standard). Imprint per house standard.
 
+## Feature ids
+
+Features live in the GitHub issues as `[F<n>] <title>`; the bullets above describe, the ids say
+whether a feature exists (#37). `node tools/feature-drift.mjs` compares these headings with the
+issues. Features filed later than the first twenty have a bare `[F]` title (no id yet), so they
+stay bullets only, under the sections above.
+
+### F1 - Key-combo privacy filter
+
+Issue [#1](https://github.com/soyoxymor0n/cmdnudge/issues/1): capture-side privacy rules, "the key passes through unchanged". Details: [`09-input-capture-and-privacy.md`](09-input-capture-and-privacy.md).
+
+### F2 - Mac key capture: CGEventTap + secure input
+
+Issue [#2](https://github.com/soyoxymor0n/cmdnudge/issues/2): the listening half of habit detection (Mac coach, above). Auto-pause during secure input: [`09-input-capture-and-privacy.md`](09-input-capture-and-privacy.md).
+
+### F3 - Context: app family, layout, keyboard type
+
+Issue [#3](https://github.com/soyoxymor0n/cmdnudge/issues/3): the frontmost-app lookup and layout/keyboard detection that habit detection needs.
+
+### F4 - Habit map library: ~50 habits × US/DE/AT × Apple/PC
+
+Issue [#4](https://github.com/soyoxymor0n/cmdnudge/issues/4): the [P0] habit map under Shortcut library. Rules: [`08-shortcut-library-and-habit-map.md`](08-shortcut-library-and-habit-map.md).
+
+### F5 - Matcher + correct-use counting
+
+Issue [#5](https://github.com/soyoxymor0n/cmdnudge/issues/5): the match against the habit map and the [P0] correct-use counting that moves an action toward "mastered".
+
+### F6 - Destructive-collision guard (right ⌘Q from AltGr+Q)
+
+Issue [#6](https://github.com/soyoxymor0n/cmdnudge/issues/6): the [P0] destructive-collision guard under Mac coach. Scope decision: [#39](https://github.com/soyoxymor0n/cmdnudge/issues/39).
+
+### F7 - Non-activating toast
+
+Issue [#7](https://github.com/soyoxymor0n/cmdnudge/issues/7): the toast habit detection shows ("Ctrl+C → ⌘C · Copy"). Design: [`04-design.md`](04-design.md).
+
+### F8 - Local store: counters, daily, progress
+
+Issue [#8](https://github.com/soyoxymor0n/cmdnudge/issues/8): the SQLite counters the counting and stats screens read. Storage: [`03-architecture.md`](03-architecture.md).
+
+### F9 - Menu bar: pause, status, last hints
+
+Issue [#9](https://github.com/soyoxymor0n/cmdnudge/issues/9): the [P0] pause and its "Paused while a password field is active" status (#41).
+
+### F10 - Onboarding + settings (permissions, keyboard, key check)
+
+Issue [#10](https://github.com/soyoxymor0n/cmdnudge/issues/10): the [P1] onboarding under Mac coach.
+
+### F11 - Stats screen: habits still costing you
+
+Issue [#11](https://github.com/soyoxymor0n/cmdnudge/issues/11): the [P1] stats screen + missed list. Design: [`04-design.md`](04-design.md).
+
+### F12 - Learning modes: toast / translate / strict
+
+Issue [#12](https://github.com/soyoxymor0n/cmdnudge/issues/12): the [P1] learning mode setting under Mac coach.
+
+### F13 - Local signed build + install to /Applications
+
+Issue [#13](https://github.com/soyoxymor0n/cmdnudge/issues/13): the local signing and install the budget row "Signing, notarization, installers" starts with.
+
+### F14 - Landing page cmdnudge.com
+
+Issue [#14](https://github.com/soyoxymor0n/cmdnudge/issues/14): the [P1] landing page under Web. Copy: [`07-landing-copy-strategy.md`](07-landing-copy-strategy.md).
+
+### F15 - Privacy + imprint pages
+
+Issue [#15](https://github.com/soyoxymor0n/cmdnudge/issues/15): the [P1] privacy page under Web, imprint per house standard.
+
+### F16 - Export / import + file sync
+
+Issue [#16](https://github.com/soyoxymor0n/cmdnudge/issues/16): the [P1] file sync and export/import under Sync.
+
+### F17 - Windows recorder
+
+Issue [#17](https://github.com/soyoxymor0n/cmdnudge/issues/17): the Windows recorder section above (usage counting, ranking, preview toast).
+
+### F18 - Hosted sync with account
+
+Issue [#18](https://github.com/soyoxymor0n/cmdnudge/issues/18): the [P1] hosted sync under Sync. Architecture: [`03-architecture.md`](03-architecture.md).
+
+### F19 - Mouse-to-menu hints
+
+Issue [#19](https://github.com/soyoxymor0n/cmdnudge/issues/19): the [P1] mouse-to-menu hints under Mac coach (Key Promoter X threshold, D8).
+
+### F20 - Release pipeline: notarized DMG from public CI
+
+Issue [#20](https://github.com/soyoxymor0n/cmdnudge/issues/20): the budget row "Signing, notarization, installers, release pipeline".
+
 ## Deferred
 
 All in [`05-phase2-directions.md`](05-phase2-directions.md): practice drills, more layouts, Linux, per-team rollout, community data contributions in the app, binding an action to a mouse button through MMF NG.
