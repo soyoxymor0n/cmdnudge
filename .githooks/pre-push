@@ -5,6 +5,9 @@
 # git exports repo-locating vars to hooks; the cwd is the worktree root, so git rediscovers everything,
 # and the npm test below must not inherit them (fixture repos in temp dirs).
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_PREFIX
+# Shas of trunk pushes this block already checked against origin/alpha (the body skips its beta freshness
+# check for them). Reset here, so a value inherited from the caller can never skip that check.
+PRE_PUSH_TRUNK_CHECKED=""
 _bm_in=$(mktemp 2>/dev/null || echo ".git/branch-model-in.$$")
 _bm_out=$(mktemp 2>/dev/null || echo ".git/branch-model-out.$$")
 cat > "$_bm_in"
@@ -12,6 +15,27 @@ cat > "$_bm_in"
 _bm_zero=0000000000000000000000000000000000000000
 _bm_is_zero() { case "$1" in *[!0]*) return 1 ;; *) return 0 ;; esac; }
 _bm_fail() { echo "pre-push: $1" >&2; rm -f "$_bm_in" "$_bm_out"; exit 1; }
+_bm_in_tree() {
+	_bm_t=$1; shift
+	if [ "$(git rev-parse HEAD 2>/dev/null)" = "$_bm_t" ] && [ -z "$(git status --porcelain --untracked-files=all 2>/dev/null)" ]; then
+		"$@"; return $?
+	fi
+	_bm_top=$(pwd)
+	_bm_wt="$(dirname "$_bm_top")/$(basename "$_bm_top").prepush-$(printf '%s' "$_bm_t" | cut -c1-12)"
+	git worktree remove --force "$_bm_wt" >/dev/null 2>&1
+	rm -rf "$_bm_wt"
+	if ! git worktree add -q --detach "$_bm_wt" "$_bm_t" >/dev/null 2>&1; then
+		echo "pre-push: cannot make a clean checkout of $_bm_t to test it - refusing." >&2
+		return 1
+	fi
+	[ -d "$_bm_top/node_modules" ] && ln -s "$_bm_top/node_modules" "$_bm_wt/node_modules"
+	(cd "$_bm_wt" && "$@")
+	_bm_rc=$?
+	rm -f "$_bm_wt/node_modules" 2>/dev/null
+	git worktree remove --force "$_bm_wt" >/dev/null 2>&1 || rm -rf "$_bm_wt"
+	git worktree prune >/dev/null 2>&1
+	return $_bm_rc
+}
 _bm_moved=0
 if git rev-parse -q --verify refs/remotes/origin/alpha >/dev/null 2>&1 || grep -q ' refs/heads/alpha ' "$_bm_in"; then
 	_bm_moved=1
@@ -38,6 +62,8 @@ while read -r _bm_lr _bm_ls _bm_rr _bm_rs || [ -n "$_bm_lr" ]; do
 			_bm_rs=$(git rev-parse -q --verify refs/remotes/origin/beta 2>/dev/null) || _bm_rs=$_bm_zero
 		fi
 		# The body's trunk tier lives under refs/heads/beta: show the trunk push to it under that name.
+		# origin/alpha was checked above; origin/beta is not the trunk, so the body must not check against it.
+		PRE_PUSH_TRUNK_CHECKED="$PRE_PUSH_TRUNK_CHECKED $_bm_ls"
 		echo "$_bm_lr $_bm_ls refs/heads/beta $_bm_rs" >> "$_bm_out"
 		;;
 	refs/heads/beta)
@@ -50,7 +76,7 @@ while read -r _bm_lr _bm_ls _bm_rr _bm_rs || [ -n "$_bm_lr" ]; do
 			git fetch -q origin alpha 2>/dev/null
 			if ! git merge-base --is-ancestor "$_bm_ls" refs/remotes/origin/alpha 2>/dev/null; then
 				_bm_fail "refusing to promote to beta a commit that is not on origin/alpha.
-  beta is promoted from the trunk: land it on alpha first (git push origin alpha), then /ship test."
+  beta is promoted from the trunk: land it on alpha first (git push origin alpha), then /shipit test."
 			fi
 		fi
 		if [ "$AUTHOR_CHECK_SKIP" != "1" ]; then
@@ -68,11 +94,10 @@ while read -r _bm_lr _bm_ls _bm_rr _bm_rs || [ -n "$_bm_lr" ]; do
 		elif [ -f tools/test-stamp.mjs ] && node tools/test-stamp.mjs check "$_bm_ls" </dev/null; then
 			echo "pre-push: this exact tree already passed the FULL suite - promoting to beta without running it again." >&2
 		else
-			[ "$(git rev-parse HEAD)" = "$_bm_ls" ] || _bm_fail "promote to beta: check out the promoted commit first (the full suite runs on the working tree)."
 			_bm_lease=""
 			[ -f tools/machine-lease.mjs ] && _bm_lease=$(node tools/machine-lease.mjs acquire "$(basename "$PWD")" </dev/null)
 			echo "pre-push: running the FULL suite before this promote to beta..." >&2
-			if ! npm test </dev/null; then
+			if ! _bm_in_tree "$_bm_ls" npm test </dev/null; then
 				[ -n "$_bm_lease" ] && node tools/machine-lease.mjs release "$_bm_lease" </dev/null
 				_bm_fail "the full suite failed - refusing to promote to beta. Quarantine or fix the test on alpha first."
 			fi
@@ -85,7 +110,7 @@ while read -r _bm_lr _bm_ls _bm_rr _bm_rs || [ -n "$_bm_lr" ]; do
 			git fetch -q origin beta 2>/dev/null
 			if ! git merge-base --is-ancestor "$_bm_ls" refs/remotes/origin/beta 2>/dev/null; then
 				_bm_fail "refusing to promote to main a commit that is not on origin/beta.
-  main is promoted from the closed test: /ship test first, then /ship release."
+  main is promoted from the closed test: /shipit test first, then /shipit release."
 			fi
 		fi
 		echo "$_bm_lr $_bm_ls $_bm_rr $_bm_rs" >> "$_bm_out"
