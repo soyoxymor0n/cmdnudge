@@ -63,23 +63,25 @@ pub fn in_terminal() -> bool {
     if !super::context::accessibility_granted() {
         return false;
     }
-    let r = refs();
-    unsafe {
-        let Some(el) = copy(r.system as AXUIElementRef, r.focused) else { return false };
-        let classes = copy(el, r.classes);
-        CFRelease(el);
-        let Some(list) = classes else { return false };
-        let mut found = false;
-        if CFGetTypeID(list) == CFArrayGetTypeID() {
-            for i in 0..CFArrayGetCount(list) {
-                let v = CFArrayGetValueAtIndex(list, i);
-                if CFGetTypeID(v) == CFStringGetTypeID() && (*(v as *const NSString)).to_string() == XTERM_CLASS {
-                    found = true;
-                    break;
+    objc2::rc::autoreleasepool(|_| {
+        let r = refs();
+        unsafe {
+            let Some(el) = copy(r.system as AXUIElementRef, r.focused) else { return false };
+            let classes = copy(el, r.classes);
+            CFRelease(el);
+            let Some(list) = classes else { return false };
+            let mut found = false;
+            if CFGetTypeID(list) == CFArrayGetTypeID() {
+                for i in 0..CFArrayGetCount(list) {
+                    let v = CFArrayGetValueAtIndex(list, i);
+                    if CFGetTypeID(v) == CFStringGetTypeID() && (*(v as *const NSString)).to_string() == XTERM_CLASS {
+                        found = true;
+                        break;
+                    }
                 }
             }
+            CFRelease(list);
+            found
         }
-        CFRelease(list);
-        found
-    }
+    })
 }

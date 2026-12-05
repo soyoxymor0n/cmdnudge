@@ -52,8 +52,10 @@ extern "C" fn callback(_proxy: *mut c_void, kind: u32, event: CGEventRef, _info:
             // #44: Command held alone can show the overlay. Our own posted events do not count.
             if CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) != OUR_EVENTS {
                 if let Some(engine) = ENGINE.load(Ordering::Relaxed).as_ref() {
-                    let m = mods_from_flags(CGEventGetFlags(event));
-                    engine.overlay_flags(m.cmd(), m.ctrl || m.shift || m.opt());
+                    if engine.overlay_enabled() {
+                        let m = mods_from_flags(CGEventGetFlags(event));
+                        engine.overlay_flags(m.cmd(), m.ctrl || m.shift || m.opt());
+                    }
                 }
             }
             return event;
@@ -72,7 +74,9 @@ extern "C" fn callback(_proxy: *mut c_void, kind: u32, event: CGEventRef, _info:
         let mods = mods_from_flags(CGEventGetFlags(event));
         // #44: a key pressed with Command held is a shortcut, so it stops the overlay from showing.
         if let Some(engine) = ENGINE.load(Ordering::Relaxed).as_ref() {
-            engine.overlay_key(mods.cmd());
+            if engine.overlay_enabled() {
+                engine.overlay_key(mods.cmd());
+            }
         }
         let held = Held { cmd: mods.cmd(), ctrl: mods.ctrl, opt: mods.opt(), shift: mods.shift };
         // ---- The privacy filter. Anything that is not a key combination ends here. ----
@@ -84,20 +88,22 @@ extern "C" fn callback(_proxy: *mut c_void, kind: u32, event: CGEventRef, _info:
         let Some(label) = keymap::label(key, layout) else { return event };
         let chord = Chord { mods, key: label.to_string() };
         let repeat = CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_AUTOREPEAT) != 0;
-        let app = context::frontmost_app();
         let active = TAP_STATE.load(Ordering::Relaxed) == 2;
-        match engine.on_key(&chord, &app.bundle_id, &app.name, repeat) {
-            Decision::Block if active => std::ptr::null_mut(),
-            Decision::Replace(p) if active => {
-                if let Some(code) = keymap::keycode(&p.key, layout) {
-                    post_chord(code, p.as_mods());
-                    std::ptr::null_mut()
-                } else {
-                    event
+        objc2::rc::autoreleasepool(|_| {
+            let app = context::frontmost_app();
+            match engine.on_key(&chord, &app.bundle_id, &app.name, repeat) {
+                Decision::Block if active => std::ptr::null_mut(),
+                Decision::Replace(p) if active => {
+                    if let Some(code) = keymap::keycode(&p.key, layout) {
+                        post_chord(code, p.as_mods());
+                        std::ptr::null_mut()
+                    } else {
+                        event
+                    }
                 }
+                _ => event,
             }
-            _ => event,
-        }
+        })
     }
 }
 
@@ -129,13 +135,19 @@ unsafe fn post_chord(keycode: u16, m: Mods) {
     }
 }
 
+fn set_tap_state(engine: &Engine, state: u8) {
+    if TAP_STATE.swap(state, Ordering::Relaxed) != state {
+        engine.notify();
+    }
+}
+
 /// Starts the tap thread. It retries until a permission is granted, so onboarding
 /// does not need an app restart.
 pub fn start(engine: &'static Engine) {
     ENGINE.store(engine as *const Engine as *mut Engine, Ordering::Relaxed);
     std::thread::Builder::new()
         .name("cmdnudge-tap".into())
-        .spawn(|| loop {
+        .spawn(move || loop {
             let trusted = unsafe { AXIsProcessTrusted() };
             let options = if trusted { K_CG_EVENT_TAP_OPTION_DEFAULT } else { K_CG_EVENT_TAP_OPTION_LISTEN_ONLY };
             let port = unsafe {
@@ -149,12 +161,12 @@ pub fn start(engine: &'static Engine) {
                 )
             };
             if port.is_null() {
-                TAP_STATE.store(0, Ordering::Relaxed);
+                set_tap_state(engine, 0);
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 continue;
             }
             TAP_PORT.store(port, Ordering::Relaxed);
-            TAP_STATE.store(if trusted { 2 } else { 1 }, Ordering::Relaxed);
+            set_tap_state(engine, if trusted { 2 } else { 1 });
             unsafe {
                 let source = CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0);
                 let rl = CFRunLoopGetCurrent();

@@ -66,6 +66,11 @@ impl Hold {
             _ => Step::Nothing,
         }
     }
+
+    /// Timestamp when the overlay should show if nothing spoils the hold.
+    pub fn deadline(&self) -> Option<i64> {
+        self.since.filter(|_| !self.spoiled && !self.shown).map(|t| t + HOLD_MS)
+    }
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -152,6 +157,20 @@ mod tests {
         h.flags(true, false, 0);
         h.tick(HOLD_MS);
         assert_eq!(h.key(true), Step::Hide);
+    }
+
+    #[test]
+    fn deadline_is_only_set_while_waiting_to_show() {
+        let mut h = Hold::default();
+        assert_eq!(h.deadline(), None);
+        h.flags(true, false, 100);
+        assert_eq!(h.deadline(), Some(100 + HOLD_MS));
+        h.tick(100 + HOLD_MS);
+        assert_eq!(h.deadline(), None, "already shown");
+        h.flags(true, true, 500);
+        assert_eq!(h.deadline(), None, "spoiled");
+        h.flags(false, false, 600);
+        assert_eq!(h.deadline(), None, "released");
     }
 
     fn fixture() -> Library {

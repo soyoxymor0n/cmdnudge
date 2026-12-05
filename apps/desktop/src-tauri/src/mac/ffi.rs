@@ -71,6 +71,7 @@ unsafe extern "C" {
     pub fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     pub fn CFRunLoopRun();
     pub fn CFRunLoopRunInMode(mode: CFStringRef, seconds: f64, return_after_source_handled: bool) -> i32;
+    pub fn CFRunLoopStop(rl: CFRunLoopRef);
     pub fn CFRelease(cf: *const c_void);
     pub fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
 }
@@ -88,6 +89,7 @@ unsafe extern "C" {
     pub fn TISGetInputSourceProperty(source: *mut c_void, key: CFStringRef) -> *const c_void;
     pub static kTISPropertyInputSourceID: CFStringRef;
     pub static kTISPropertyUnicodeKeyLayoutData: CFStringRef;
+    pub static kTISNotifySelectedKeyboardInputSourceChanged: CFStringRef;
     pub fn LMGetKbdType() -> u8;
     pub fn KBGetLayoutType(keyboard_type: i16) -> u32;
     pub fn UCKeyTranslate(

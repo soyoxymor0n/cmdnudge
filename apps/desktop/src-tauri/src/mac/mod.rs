@@ -4,6 +4,7 @@ mod ffi;
 pub mod focus;
 pub mod keycaps;
 pub mod menus;
+pub mod overlay_panel;
 pub mod tap;
 pub mod toast;
 

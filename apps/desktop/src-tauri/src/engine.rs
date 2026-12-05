@@ -11,8 +11,9 @@ use crate::settings::{Kept, Mode, Settings};
 use crate::store::{self, Kind, Store};
 use serde::Serialize;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, PartialEq)]
@@ -115,6 +116,8 @@ pub struct Engine {
     changed: OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Hold Command for the overlay (#44). Its steps go to `overlay`, which the app shows or hides.
     hold: Mutex<overlay::Hold>,
+    overlay_enabled: AtomicBool,
+    hold_wake: Condvar,
     overlay: OnceLock<Box<dyn Fn(Step) + Send + Sync>>,
 }
 
@@ -129,10 +132,11 @@ fn now_ms() -> i64 {
 
 impl Engine {
     pub fn new(store: Store) -> Engine {
-        let settings = store
+        let settings: Settings = store
             .setting("settings")
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        let overlay_enabled = AtomicBool::new(settings.overlay);
         Engine {
             store: Mutex::new(store),
             settings: RwLock::new(settings),
@@ -145,8 +149,14 @@ impl Engine {
             terminal_probe: OnceLock::new(),
             changed: OnceLock::new(),
             hold: Mutex::new(overlay::Hold::default()),
+            overlay_enabled,
+            hold_wake: Condvar::new(),
             overlay: OnceLock::new(),
         }
+    }
+
+    pub fn overlay_enabled(&self) -> bool {
+        self.overlay_enabled.load(Ordering::Relaxed)
     }
 
     /// #44: the platform layer shows or hides the overlay on these steps (see lib.rs).
@@ -164,7 +174,14 @@ impl Engine {
 
     /// Modifier keys changed (from the event tap). `others` is Control, Option or Shift held.
     pub fn overlay_flags(&self, cmd: bool, others: bool) {
-        let step = self.hold.lock().unwrap().flags(cmd, others, now_ms());
+        let (step, notify) = {
+            let mut hold = self.hold.lock().unwrap();
+            let step = hold.flags(cmd, others, now_ms());
+            (step, hold.deadline().is_some())
+        };
+        if notify {
+            self.hold_wake.notify_one();
+        }
         self.overlay_step(step);
     }
 
@@ -174,7 +191,33 @@ impl Engine {
         self.overlay_step(step);
     }
 
+    /// Event-driven hold timer: blocks when Command is not held (0 idle wakeups) and wakes once at the hold deadline.
+    pub fn start_overlay_timer(&'static self) {
+        std::thread::Builder::new()
+            .name("cmdnudge-overlay".into())
+            .spawn(move || loop {
+                let step = {
+                    let mut hold = self.hold.lock().unwrap();
+                    loop {
+                        if let Some(deadline) = hold.deadline() {
+                            let wait_ms = deadline - now_ms();
+                            if wait_ms <= 0 {
+                                break hold.tick(now_ms());
+                            }
+                            let (g, _) = self.hold_wake.wait_timeout(hold, Duration::from_millis(wait_ms as u64)).unwrap();
+                            hold = g;
+                        } else {
+                            hold = self.hold_wake.wait(hold).unwrap();
+                        }
+                    }
+                };
+                self.overlay_step(step);
+            })
+            .expect("overlay timer thread");
+    }
+
     /// Called on a timer; shows the overlay once Command has been held long enough.
+    #[allow(dead_code)]
     pub fn overlay_tick(&self) {
         let step = self.hold.lock().unwrap().tick(now_ms());
         self.overlay_step(step);
@@ -240,7 +283,13 @@ impl Engine {
         if let Ok(json) = serde_json::to_string(&s) {
             let _ = self.store.lock().unwrap().set_setting("settings", &json);
         }
+        let enabled = s.overlay;
+        self.overlay_enabled.store(enabled, Ordering::Relaxed);
         *self.settings.write().unwrap() = s;
+        if !enabled {
+            let step = self.hold.lock().unwrap().flags(false, false, now_ms());
+            self.overlay_step(step);
+        }
         self.notify();
     }
 

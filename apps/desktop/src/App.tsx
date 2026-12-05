@@ -8,6 +8,11 @@ import { mac, win } from "./chords";
 
 type View = "onboarding" | "stats" | "library" | "settings";
 
+function initialView(): View {
+  const v = new URLSearchParams(window.location.search).get("view");
+  return v === "onboarding" || v === "stats" || v === "library" || v === "settings" ? v : "stats";
+}
+
 function useLive<T>(load: () => Promise<T>, everyMs = 1500): [T | null, () => void] {
   const [value, setValue] = useState<T | null>(null);
   const refresh = useCallback(() => {
@@ -15,12 +20,19 @@ function useLive<T>(load: () => Promise<T>, everyMs = 1500): [T | null, () => vo
   }, [load]);
   useEffect(() => {
     refresh();
-    const un = onChanged(refresh);
+    const un = onChanged(() => {
+      if (document.visibilityState === "visible") refresh();
+    });
+    const onVis = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+    document.addEventListener("visibilitychange", onVis);
     const t = window.setInterval(() => {
       if (document.visibilityState === "visible") refresh();
     }, everyMs);
     return () => {
       window.clearInterval(t);
+      document.removeEventListener("visibilitychange", onVis);
       un.then((f) => f());
     };
   }, [refresh, everyMs]);
@@ -28,18 +40,22 @@ function useLive<T>(load: () => Promise<T>, everyMs = 1500): [T | null, () => vo
 }
 
 export default function App() {
-  const [view, setView] = useState<View>("stats");
+  const [view, setView] = useState<View>(initialView);
   const [status] = useLive(api.status, 1000);
   const [settings, reloadSettings] = useLive(api.settings, 4000);
   const [lib, setLib] = useState<Library | null>(null);
 
   useEffect(() => {
-    api.library().then(setLib);
     const un = onNavigate((v) => setView(v as View));
     return () => {
       un.then((f) => f());
     };
   }, []);
+  useEffect(() => {
+    if ((view === "library" || view === "settings") && !lib) {
+      api.library().then(setLib);
+    }
+  }, [view, lib]);
   useEffect(() => {
     if (settings && !settings.onboarded) setView("onboarding");
   }, [settings?.onboarded]);

@@ -101,6 +101,8 @@ fn save_settings(mut settings: Settings) {
     #[cfg(target_os = "macos")]
     mac::toast::set_position(&settings.position);
     engine().save_settings(settings);
+    #[cfg(target_os = "macos")]
+    mac::menus::wake();
 }
 
 #[derive(Serialize)]
@@ -503,6 +505,24 @@ fn show_window(app: &AppHandle, view: Option<&str>) {
         if let Some(v) = view {
             let _ = w.emit("cmdnudge://navigate", v);
         }
+        return;
+    }
+    let url = match view {
+        Some(v) => format!("index.html?view={v}"),
+        None => "index.html".into(),
+    };
+    let builder = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App(url.into()))
+        .title("cmdnudge")
+        .inner_size(920.0, 640.0)
+        .min_inner_size(720.0, 520.0)
+        .center()
+        .visible(true);
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true);
+    if let Ok(w) = builder.build() {
+        let _ = w.set_focus();
     }
 }
 
@@ -575,22 +595,28 @@ mod status_text_tests {
     }
 }
 
-/// What the overlay window shows: the frontmost app and its Mac shortcuts (#44).
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-struct OverlayView {
-    app: String,
-    rows: Vec<overlay::Row>,
+#[cfg(target_os = "macos")]
+fn sync_input_source(handle: &AppHandle) {
+    if let Some(id) = mac::context::input_source_id() {
+        let layout = keymap::Layout::from_input_source(&id);
+        let mut cur = engine().detected_layout.write().unwrap();
+        if cur.1 != id {
+            // #33: keycaps come from the layout itself, whatever it is.
+            keymap::set_runtime(&mac::keycaps::current());
+            *cur = (layout, id);
+            drop(cur);
+            if handle.get_webview_window("main").is_some() {
+                let _ = handle.emit("cmdnudge://changed", ());
+            }
+        }
+    }
 }
 
-/// Shows or hides the overlay window (#44). Runs on the main thread; the window is never focused.
+/// Shows or hides the native overlay panel (#44). Runs on the main thread; never takes focus.
 #[cfg(target_os = "macos")]
-fn overlay_step(app: &AppHandle, step: overlay::Step) {
-    let Some(w) = app.get_webview_window("overlay") else { return };
+fn overlay_step(step: overlay::Step) {
     match step {
-        overlay::Step::Hide => {
-            let _ = w.hide();
-        }
+        overlay::Step::Hide => mac::overlay_panel::hide(),
         overlay::Step::Show => {
             let front = mac::context::frontmost_app();
             let allowed = engine().overlay_allowed(&front.bundle_id, mac::context::screen_shared(), mac::context::secure_input());
@@ -598,10 +624,8 @@ fn overlay_step(app: &AppHandle, step: overlay::Step) {
                 return;
             }
             let family = library::get().family_of(&front.bundle_id).id.clone();
-            let view = OverlayView { app: front.name, rows: overlay::rows(library::get(), &family) };
-            let _ = w.emit("cmdnudge://overlay", view);
-            let _ = w.center();
-            let _ = w.show();
+            let rows = overlay::rows(library::get(), &family);
+            mac::overlay_panel::show(&front.name, &rows);
         }
         overlay::Step::Nothing => {}
     }
@@ -713,7 +737,9 @@ pub fn run() {
 
             let handle = app.handle().clone();
             e.on_changed(move || {
-                let _ = handle.emit("cmdnudge://changed", ());
+                if handle.get_webview_window("main").is_some() {
+                    let _ = handle.emit("cmdnudge://changed", ());
+                }
                 refresh_tray(&handle);
             });
 
@@ -761,69 +787,21 @@ pub fn run() {
                     }
                 });
                 // The layout can change at any time (menu bar input menu). TIS wants the main thread.
+                sync_input_source(app.handle());
                 let handle = app.handle().clone();
-                std::thread::spawn(move || loop {
-                    let h = handle.clone();
-                    let _ = handle.run_on_main_thread(move || {
-                        if let Some(id) = mac::context::input_source_id() {
-                            let layout = keymap::Layout::from_input_source(&id);
-                            let mut cur = engine().detected_layout.write().unwrap();
-                            if cur.1 != id {
-                                // #33: keycaps come from the layout itself, whatever it is.
-                                keymap::set_runtime(&mac::keycaps::current());
-                                *cur = (layout, id);
-                                drop(cur);
-                                let _ = h.emit("cmdnudge://changed", ());
-                            }
-                        }
-                    });
-                    std::thread::sleep(std::time::Duration::from_secs(2));
-                });
+                mac::context::observe_input_source_change(move || sync_input_source(&handle));
+                mac::context::observe_workspace_activation(mac::menus::wake);
                 // #30: an editor's built-in terminal counts as a terminal.
                 e.on_terminal_probe(mac::focus::in_terminal);
                 mac::tap::start(e);
                 mac::menus::start(e);
-                // #44: hold Command to see this app's Mac shortcuts (off by default). A hidden window
-                // that never takes focus shows the rows; a timer turns a long enough hold into a Show.
-                if let Ok(w) = tauri::WebviewWindowBuilder::new(app.handle(), "overlay", tauri::WebviewUrl::App("index.html?view=overlay".into()))
-                    .title("cmdnudge")
-                    .inner_size(440.0, 480.0)
-                    .decorations(false)
-                    .transparent(true)
-                    .shadow(false)
-                    .always_on_top(true)
-                    .skip_taskbar(true)
-                    .resizable(false)
-                    .focusable(false)
-                    .visible(false)
-                    .build()
-                {
-                    // The card is smaller than the window and the overlay only displays: clicks pass through.
-                    let _ = w.set_ignore_cursor_events(true);
-                }
+                // #44: hold Command to see this app's Mac shortcuts (off by default). Rendered as a
+                // native NSPanel and timed via a condition variable (0 idle wakeups).
                 let handle = app.handle().clone();
                 e.on_overlay(move |step| {
-                    let h = handle.clone();
-                    let _ = handle.run_on_main_thread(move || overlay_step(&h, step));
+                    let _ = handle.run_on_main_thread(move || overlay_step(step));
                 });
-                std::thread::spawn(|| loop {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                    engine().overlay_tick();
-                });
-                // Tray status follows the tap state (permissions can be granted at any time).
-                let handle = app.handle().clone();
-                std::thread::spawn(move || {
-                    let mut last = 255u8;
-                    loop {
-                        let now = mac::tap::TAP_STATE.load(std::sync::atomic::Ordering::Relaxed);
-                        if now != last {
-                            last = now;
-                            refresh_tray(&handle);
-                            let _ = handle.emit("cmdnudge://changed", ());
-                        }
-                        std::thread::sleep(std::time::Duration::from_secs(1));
-                    }
-                });
+                e.start_overlay_timer();
             }
 
             #[cfg(target_os = "macos")]
@@ -879,12 +857,14 @@ pub fn run() {
             }
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+        .build(tauri::generate_context!())
+        .expect("error while building cmdnudge")
+        .run(|_app, event| {
+            // Keep the menu bar app running when the settings/stats window is closed; Quit uses app.exit(0).
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                if code.is_none() {
+                    api.prevent_exit();
+                }
             }
-        })
-        .run(tauri::generate_context!())
-        .expect("error while running cmdnudge");
+        });
 }

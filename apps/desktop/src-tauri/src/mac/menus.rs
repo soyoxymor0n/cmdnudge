@@ -12,7 +12,7 @@
 
 use super::ffi::{
     CFMachPortCreateRunLoopSource, CFMachPortInvalidate, CFMachPortRef, CFRelease, CFRunLoopAddSource,
-    CFRunLoopGetCurrent, CFRunLoopRemoveSource, CFRunLoopRunInMode, CFRunLoopSourceRef, CFStringRef,
+    CFRunLoopGetCurrent, CFRunLoopRemoveSource, CFRunLoopRunInMode, CFRunLoopSourceRef, CFRunLoopStop, CFStringRef,
     CGEventGetFlags, CGEventRef, CGEventTapCreate, CGEventTapEnable, K_CG_EVENT_FLAG_MASK_ALTERNATE,
     K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_FLAG_MASK_CONTROL, K_CG_EVENT_FLAG_MASK_SHIFT,
     K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_EVENT_LEFT_MOUSE_UP, K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT,
@@ -21,10 +21,12 @@ use super::ffi::{
 };
 use crate::engine::{Engine, ToastSpec, ToastStyle};
 use crate::menu_tips::{self, Tracker, WindowButton};
-use objc2_app_kit::{NSRunningApplication, NSWorkspace};
+use objc2::rc::autoreleasepool;
 use objc2_foundation::NSString;
 use std::cell::RefCell;
 use std::ffi::{c_void, CString};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 type AXUIElementRef = *const c_void;
@@ -127,6 +129,7 @@ struct State {
     names: Names,
     system: AXUIElementRef,
     own_pid: i32,
+    debug: bool,
     mouse_tap: CFMachPortRef,
     bundle_id: String,
     highlight: Option<Highlight>,
@@ -134,6 +137,26 @@ struct State {
     pending: Option<(Highlight, f64, Instant)>,
     pressed_button: Option<PressedButton>,
     tracker: Tracker,
+}
+
+static MENUS_RL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+static IDLE_WAKE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+
+fn idle_wake() -> &'static (Mutex<bool>, Condvar) {
+    IDLE_WAKE.get_or_init(|| (Mutex::new(false), Condvar::new()))
+}
+
+/// Wakes the menu watcher loop immediately (on app activation or settings change).
+pub fn wake() {
+    WAKE_PENDING.store(true, Ordering::SeqCst);
+    let (m, cv) = idle_wake();
+    *m.lock().unwrap() = true;
+    cv.notify_one();
+    let rl = MENUS_RL.load(Ordering::Acquire);
+    if !rl.is_null() {
+        unsafe { CFRunLoopStop(rl) };
+    }
 }
 
 thread_local! {
@@ -206,41 +229,43 @@ unsafe fn highlight(st: &mut State, element: AXUIElementRef) {
 }
 
 extern "C" fn on_notification(_o: AXObserverRef, element: AXUIElementRef, notification: CFStringRef, _refcon: *mut c_void) {
-    STATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let Some(st) = guard.as_mut() else { return };
-        let name = unsafe { (*(notification as *const NSString)).to_string() };
-        let debug = std::env::var_os("CMDNUDGE_DEBUG").is_some();
-        unsafe {
-            if debug {
-                eprintln!("menus: {name} title={:?}", attr_string(element, st.names.title));
-            }
-            if name == "AXMenuItemSelected" {
-                highlight(st, element);
-            } else if name == "AXSelectedChildrenChanged" {
-                // macOS 26+: the open menu reports its highlighted item as its selected child. An
-                // empty selection (the click flash, the pointer leaving the menu) keeps the last one;
-                // the pick check still needs the pointer over it.
-                if attr_string(element, st.names.role).as_deref() != Some("AXMenu") {
-                    return;
-                }
-                let Some(list) = copy_attr(element, st.names.selected_children) else { return };
-                if CFGetTypeID(list) == CFArrayGetTypeID() && CFArrayGetCount(list) > 0 {
-                    highlight(st, CFArrayGetValueAtIndex(list, 0));
-                }
-                CFRelease(list);
-            } else if name == "AXMenuClosed" {
-                let Some(h) = st.highlight.take() else { return };
+    autoreleasepool(|_| {
+        STATE.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let Some(st) = guard.as_mut() else { return };
+            let name = unsafe { (*(notification as *const NSString)).to_string() };
+            let debug = st.debug;
+            unsafe {
                 if debug {
-                    eprintln!("menus: closed after {:?} ({}), pointer {:?}, frame {:?}", h.at.elapsed(), h.shortcut, pointer(), h.frame);
+                    eprintln!("menus: {name} title={:?}", attr_string(element, st.names.title));
                 }
-                if menu_tips::inside(pointer(), h.frame) {
-                    let highlighted = h.at.elapsed().as_secs_f64();
-                    st.pending = Some((h, highlighted, Instant::now()));
-                    settle(st, debug);
+                if name == "AXMenuItemSelected" {
+                    highlight(st, element);
+                } else if name == "AXSelectedChildrenChanged" {
+                    // macOS 26+: the open menu reports its highlighted item as its selected child. An
+                    // empty selection (the click flash, the pointer leaving the menu) keeps the last one;
+                    // the pick check still needs the pointer over it.
+                    if attr_string(element, st.names.role).as_deref() != Some("AXMenu") {
+                        return;
+                    }
+                    let Some(list) = copy_attr(element, st.names.selected_children) else { return };
+                    if CFGetTypeID(list) == CFArrayGetTypeID() && CFArrayGetCount(list) > 0 {
+                        highlight(st, CFArrayGetValueAtIndex(list, 0));
+                    }
+                    CFRelease(list);
+                } else if name == "AXMenuClosed" {
+                    let Some(h) = st.highlight.take() else { return };
+                    if debug {
+                        eprintln!("menus: closed after {:?} ({}), pointer {:?}, frame {:?}", h.at.elapsed(), h.shortcut, pointer(), h.frame);
+                    }
+                    if menu_tips::inside(pointer(), h.frame) {
+                        let highlighted = h.at.elapsed().as_secs_f64();
+                        st.pending = Some((h, highlighted, Instant::now()));
+                        settle(st, debug);
+                    }
                 }
             }
-        }
+        });
     });
 }
 
@@ -277,12 +302,6 @@ fn settle(st: &mut State, debug: bool) {
     }
 }
 
-unsafe fn bundle_id_for_pid(pid: i32) -> Option<String> {
-    NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
-        .and_then(|a| a.bundleIdentifier())
-        .map(|s| s.to_string())
-}
-
 unsafe fn on_mouse_down(st: &mut State, event: CGEventRef, debug: bool) {
     st.pressed_button = None;
     let mod_mask = K_CG_EVENT_FLAG_MASK_COMMAND
@@ -311,7 +330,7 @@ unsafe fn on_mouse_down(st: &mut State, event: CGEventRef, debug: bool) {
     };
     CFRelease(el);
     let (Some(kind), Some(frame)) = (kind, frame) else { return };
-    let bundle_id = bundle_id_for_pid(pid).unwrap_or_else(|| st.bundle_id.clone());
+    let bundle_id = super::context::bundle_id_for_pid(pid).unwrap_or_else(|| st.bundle_id.clone());
     if debug {
         eprintln!("menus: window button down {kind:?} in {bundle_id}, frame {frame:?}");
     }
@@ -352,23 +371,25 @@ unsafe fn on_mouse_up(st: &mut State, event: CGEventRef, debug: bool) {
 }
 
 extern "C" fn mouse_callback(_proxy: *mut c_void, kind: u32, event: CGEventRef, _info: *mut c_void) -> CGEventRef {
-    STATE.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let Some(st) = guard.as_mut() else { return };
-        if kind == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT || kind == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT {
-            if !st.mouse_tap.is_null() {
-                unsafe { CGEventTapEnable(st.mouse_tap, true) };
+    autoreleasepool(|_| {
+        STATE.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let Some(st) = guard.as_mut() else { return };
+            if kind == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT || kind == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT {
+                if !st.mouse_tap.is_null() {
+                    unsafe { CGEventTapEnable(st.mouse_tap, true) };
+                }
+                return;
             }
-            return;
-        }
-        let debug = std::env::var_os("CMDNUDGE_DEBUG").is_some();
-        unsafe {
-            if kind == K_CG_EVENT_LEFT_MOUSE_DOWN {
-                on_mouse_down(st, event, debug);
-            } else if kind == K_CG_EVENT_LEFT_MOUSE_UP {
-                on_mouse_up(st, event, debug);
+            let debug = st.debug;
+            unsafe {
+                if kind == K_CG_EVENT_LEFT_MOUSE_DOWN {
+                    on_mouse_down(st, event, debug);
+                } else if kind == K_CG_EVENT_LEFT_MOUSE_UP {
+                    on_mouse_up(st, event, debug);
+                }
             }
-        }
+        });
     });
     event
 }
@@ -458,6 +479,8 @@ pub fn start(engine: &'static Engine) {
         .name("cmdnudge-menus".into())
         .spawn(move || {
             let own = std::process::id() as i32;
+            let debug = std::env::var_os("CMDNUDGE_DEBUG").is_some();
+            MENUS_RL.store(unsafe { CFRunLoopGetCurrent() }, Ordering::Release);
             let system = unsafe {
                 let s = AXUIElementCreateSystemWide();
                 AXUIElementSetMessagingTimeout(s, 0.08);
@@ -483,6 +506,7 @@ pub fn start(engine: &'static Engine) {
                     },
                     system,
                     own_pid: own,
+                    debug,
                     mouse_tap: std::ptr::null_mut(),
                     bundle_id: String::new(),
                     highlight: None,
@@ -495,52 +519,60 @@ pub fn start(engine: &'static Engine) {
             let mut mouse_tap: Option<MouseTap> = None;
             let mut last_wanted: Option<bool> = None;
             loop {
+                WAKE_PENDING.store(false, Ordering::SeqCst);
                 let wanted = engine.settings.read().unwrap().menu_tips && super::context::accessibility_granted();
-                if std::env::var_os("CMDNUDGE_DEBUG").is_some() && last_wanted != Some(wanted) {
+                if debug && last_wanted != Some(wanted) {
                     eprintln!("menus: observing={wanted} (setting {}, accessibility {})", engine.settings.read().unwrap().menu_tips, super::context::accessibility_granted());
                 }
                 last_wanted = Some(wanted);
-                if wanted && mouse_tap.is_none() {
-                    mouse_tap = unsafe { start_mouse_tap() };
-                } else if !wanted {
-                    if let Some(t) = mouse_tap.take() {
-                        unsafe { stop_mouse_tap(t) };
-                    }
-                }
-                let front = if wanted {
-                    NSWorkspace::sharedWorkspace().frontmostApplication().map(|a| {
-                        (a.processIdentifier(), a.bundleIdentifier().map(|s| s.to_string()).unwrap_or_default())
-                    })
-                } else {
-                    None
-                };
-                let target = front.filter(|(pid, _)| *pid > 0 && *pid != own);
-                if current.as_ref().map(|o| o.pid) != target.as_ref().map(|t| t.0) {
-                    if let Some(o) = current.take() {
-                        unsafe { stop(o) };
-                    }
-                    STATE.with(|cell| {
-                        if let Some(st) = cell.borrow_mut().as_mut() {
-                            st.highlight = None;
-                            st.bundle_id = target.as_ref().map(|t| t.1.clone()).unwrap_or_default();
+                let has_pending = autoreleasepool(|_| {
+                    if wanted && mouse_tap.is_none() {
+                        mouse_tap = unsafe { start_mouse_tap() };
+                    } else if !wanted {
+                        if let Some(t) = mouse_tap.take() {
+                            unsafe { stop_mouse_tap(t) };
                         }
-                    });
-                    if let Some((pid, _)) = target {
-                        current = unsafe { observe(pid) };
                     }
-                }
+                    let front = if wanted { super::context::frontmost_pid_and_bundle() } else { None };
+                    let target = front.filter(|(pid, _)| *pid > 0 && *pid != own);
+                    if current.as_ref().map(|o| o.pid) != target.as_ref().map(|t| t.0) {
+                        if let Some(o) = current.take() {
+                            unsafe { stop(o) };
+                        }
+                        STATE.with(|cell| {
+                            if let Some(st) = cell.borrow_mut().as_mut() {
+                                st.highlight = None;
+                                st.bundle_id = target.as_ref().map(|t| t.1.clone()).unwrap_or_default();
+                            }
+                        });
+                        if let Some((pid, _)) = target {
+                            current = unsafe { observe(pid) };
+                        }
+                    }
+                    STATE.with(|cell| cell.borrow().as_ref().is_some_and(|st| st.pending.is_some()))
+                });
                 if current.is_some() || mouse_tap.is_some() {
-                    // Delivers the observer and mouse-tap callbacks; short, so a pending pick is decided promptly.
-                    unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.15, false) };
-                    let debug = std::env::var_os("CMDNUDGE_DEBUG").is_some();
-                    STATE.with(|cell| {
-                        if let Some(st) = cell.borrow_mut().as_mut() {
-                            settle(st, debug);
-                        }
+                    if !WAKE_PENDING.load(Ordering::SeqCst) {
+                        // Delivers the observer and mouse-tap callbacks; short only while a pending close awaits mouse-up.
+                        let secs = if has_pending { 0.15 } else { 5.0 };
+                        unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, secs, false) };
+                    }
+                    autoreleasepool(|_| {
+                        STATE.with(|cell| {
+                            if let Some(st) = cell.borrow_mut().as_mut() {
+                                settle(st, debug);
+                            }
+                        });
                     });
                 } else {
-                    // No source in the run loop: it would return at once, so just wait.
-                    std::thread::sleep(std::time::Duration::from_millis(700));
+                    // No source in the run loop: wait on condvar so settings changes wake immediately.
+                    let (m, cv) = idle_wake();
+                    let mut guard = m.lock().unwrap();
+                    if !*guard && !WAKE_PENDING.load(Ordering::SeqCst) {
+                        let (g, _) = cv.wait_timeout(guard, Duration::from_secs(3)).unwrap();
+                        guard = g;
+                    }
+                    *guard = false;
                 }
             }
         })
